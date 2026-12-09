@@ -36,7 +36,7 @@ def test_user_agent_matches_contract_prefix() -> None:
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
         expected_prefix = contract["user_agent_prefix"]
     assert USER_AGENT.startswith(expected_prefix)
-    assert USER_AGENT == "paymos-wagtail/1.0.0"
+    assert USER_AGENT == "paymos-wagtail/1.0.1"
 
 
 def test_vector_01_post_signing() -> None:

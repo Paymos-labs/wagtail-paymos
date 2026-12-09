@@ -27,14 +27,50 @@ from wagtail.contrib.settings.registry import registry as wagtail_settings_regis
 from wagtail.models import Page, Site
 
 from wagtail_paymos.blocks import PaymosPaymentBlock
-from wagtail_paymos.client import PaymosClient
+from wagtail_paymos.client import (
+    PaymosApiError,
+    PaymosClient,
+    PaymosConfigurationError,
+    PaymosError,
+)
 from wagtail_paymos.conf import resolve_paymos_config
 from wagtail_paymos.models import PaymosSettings, PaymosSettingsForm
 from wagtail_paymos.signals import paymos_webhook_verified
-from wagtail_paymos.signing import CheckoutSigner, build_webhook_signature_header
-from wagtail_paymos.views import PaymosCheckoutView, PaymosWebhookView
+from wagtail_paymos.signing import (
+    CheckoutSigner,
+    WebhookPayloadError,
+    WebhookVerificationError,
+    WebhookVerifier,
+    build_webhook_signature_header,
+)
+from wagtail_paymos.views import PaymosCheckoutView, PaymosWebhookView, _error_response
 
 pytestmark = pytest.mark.django_db
+
+
+def _assert_problem_details(
+    response: Any,
+    *,
+    status: int,
+    code: str,
+    title: str,
+    detail: str | None = None,
+) -> dict[str, Any]:
+    assert response.status_code == status
+    assert response["Content-Type"] == "application/problem+json; charset=utf-8"
+    assert response["X-Content-Type-Options"] == "nosniff"
+    assert response["Cache-Control"] == "no-store"
+    data = json.loads(response.content.decode("utf-8"))
+    assert set(data.keys()) == {"type", "title", "status", "detail", "code"}
+    assert "error" not in data
+    assert data["type"] == f"https://paymos.io/docs/errors/codes#{code}"
+    assert data["title"] == title
+    assert data["status"] == status
+    assert data["code"] == code
+    assert isinstance(data["detail"], str) and data["detail"]
+    if detail is not None:
+        assert data["detail"] == detail
+    return data
 
 
 def test_real_wagtail_is_installed_and_no_pending_migrations() -> None:
@@ -281,7 +317,7 @@ def test_checkout_view_e2e_tamper_valid_redirect_and_bad_payment_url(monkeypatch
 
     # GET on checkout endpoint -> 405 Method Not Allowed
     resp_get = client.get("/paymos/checkout/")
-    assert resp_get.status_code == 405
+    _assert_problem_details(resp_get, status=405, code="method_not_allowed", title="Method Not Allowed")
     assert resp_get["Allow"] == "POST"
 
     # Build a signed form payload via CheckoutSigner (including server-derived site_id & project_id)
@@ -320,7 +356,7 @@ def test_checkout_view_e2e_tamper_valid_redirect_and_bad_payment_url(monkeypatch
         # 2. Tampered amount -> 403 BEFORE contacting Paymos API
         tampered = dict(post_data, amount="0.01")
         resp_tamper = client.post("/paymos/checkout/", tampered)
-        assert resp_tamper.status_code == 403
+        _assert_problem_details(resp_tamper, status=403, code="invalid_signature", title="Forbidden")
         assert len(outbound_calls) == 0
 
         # 3. Valid signed submission -> 303 redirect to HTTPS payment_url
@@ -336,7 +372,7 @@ def test_checkout_view_e2e_tamper_valid_redirect_and_bad_payment_url(monkeypatch
         # 4. Non-HTTPS payment_url from upstream -> 502 Bad Gateway
         next_payment_url["value"] = "http://pay.paymos.io/i/inv_insecure"
         resp_bad_url = client.post("/paymos/checkout/", post_data)
-        assert resp_bad_url.status_code == 502
+        _assert_problem_details(resp_bad_url, status=502, code="invalid_payment_url", title="Bad Gateway")
 
 
 def test_webhook_view_e2e_size_cap_auth_and_signal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -362,7 +398,7 @@ def test_webhook_view_e2e_size_cap_auth_and_signal(monkeypatch: pytest.MonkeyPat
 
         # GET -> 405
         resp_get = client.get("/paymos/webhook/")
-        assert resp_get.status_code == 405
+        _assert_problem_details(resp_get, status=405, code="method_not_allowed", title="Method Not Allowed")
         assert resp_get["Allow"] == "POST"
 
         canonical_body = (
@@ -383,8 +419,13 @@ def test_webhook_view_e2e_size_cap_auth_and_signal(monkeypatch: pytest.MonkeyPat
                 content_type="application/json",
                 HTTP_X_WEBHOOK_SIGNATURE=canonical_header,
             )
-            assert resp_no_secret.status_code == 401
-            assert resp_no_secret.json()["error"]["code"] == "invalid_signature"
+            _assert_problem_details(
+                resp_no_secret,
+                status=401,
+                code="invalid_signature",
+                title="Unauthorized",
+                detail="Invalid webhook signature.",
+            )
             assert "empty_secret" not in resp_no_secret.content.decode("utf-8")
             assert len(received_events) == 0
 
@@ -397,20 +438,31 @@ def test_webhook_view_e2e_size_cap_auth_and_signal(monkeypatch: pytest.MonkeyPat
                 content_type="application/json",
                 HTTP_X_WEBHOOK_SIGNATURE=canonical_header,
             )
-            assert resp_big.status_code == 413
+            _assert_problem_details(
+                resp_big,
+                status=413,
+                code="payload_too_large",
+                title="Payload Too Large",
+            )
             assert len(received_events) == 0
 
-            # 3. Bad signature -> 401
+            # 3. Bad signature -> 401 uniform invalid_signature
             resp_bad = client.post(
                 "/paymos/webhook/",
                 data=canonical_body,
                 content_type="application/json",
                 HTTP_X_WEBHOOK_SIGNATURE="t=1700000000,v1=" + "0" * 64,
             )
-            assert resp_bad.status_code == 401
+            _assert_problem_details(
+                resp_bad,
+                status=401,
+                code="invalid_signature",
+                title="Unauthorized",
+                detail="Invalid webhook signature.",
+            )
             assert len(received_events) == 0
 
-            # 4. Stale timestamp (> 300s old) -> 401
+            # 4. Stale timestamp (> 300s old) -> 401 uniform invalid_signature
             stale_header = build_webhook_signature_header("whsec_test_secret", 1699999000, canonical_body)
             resp_stale = client.post(
                 "/paymos/webhook/",
@@ -418,7 +470,13 @@ def test_webhook_view_e2e_size_cap_auth_and_signal(monkeypatch: pytest.MonkeyPat
                 content_type="application/json",
                 HTTP_X_WEBHOOK_SIGNATURE=stale_header,
             )
-            assert resp_stale.status_code == 401
+            _assert_problem_details(
+                resp_stale,
+                status=401,
+                code="invalid_signature",
+                title="Unauthorized",
+                detail="Invalid webhook signature.",
+            )
             assert len(received_events) == 0
 
             # 5. Valid dual-v1 canonical webhook -> 200 {"received": true} + signal fired!
@@ -522,7 +580,7 @@ def test_checkout_cross_site_replay_rejected(monkeypatch: pytest.MonkeyPatch) ->
             "csrfmiddlewaretoken": csrf_b,
         }
         resp_replay_b = client_b.post("/paymos/checkout/", replay_payload, HTTP_HOST="site-b.example.com")
-        assert resp_replay_b.status_code == 403
+        _assert_problem_details(resp_replay_b, status=403, code="invalid_signature", title="Forbidden")
         assert len(outbound_calls) == 0
 
         # Even if Site B shares the exact same project_id, site_id binding still blocks replay -> 403!
@@ -533,7 +591,7 @@ def test_checkout_cross_site_replay_rejected(monkeypatch: pytest.MonkeyPatch) ->
             replay_payload,
             HTTP_HOST="site-b.example.com",
         )
-        assert resp_replay_same_project.status_code == 403
+        _assert_problem_details(resp_replay_same_project, status=403, code="invalid_signature", title="Forbidden")
         assert len(outbound_calls) == 0
 
         # Submitting to the original Site A succeeds with 303 redirect!
@@ -644,7 +702,7 @@ def test_webhook_bounded_stream_reading_without_content_length(monkeypatch: pyte
     req_huge = StreamedRequest(huge_stream, "t=1700000000,v1=" + "a" * 64)
     view_small_cap = PaymosWebhookView.as_view(webhook_secret="whsec_stream", max_body_bytes=1024)
     resp_413 = view_small_cap(req_huge)
-    assert resp_413.status_code == 413
+    _assert_problem_details(resp_413, status=413, code="payload_too_large", title="Payload Too Large")
     assert huge_stream.bytes_read <= 1025
 
     # 2. Valid chunked stream <= max_bytes caches request._body so signal receivers can read request.body.
@@ -674,34 +732,370 @@ def test_webhook_bounded_stream_reading_without_content_length(monkeypatch: pyte
 
     req_err = StreamedRequest(FailingStream(), sig)
     resp_400 = view_small_cap(req_err)
-    assert resp_400.status_code == 400
+    _assert_problem_details(resp_400, status=400, code="invalid_body", title="Bad Request")
 
 
 def test_webhook_401_does_not_leak_internal_config_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
-    """P2-2 regression: internal config failures map to generic 'invalid_signature' in HTTP 401."""
+    """All pre-verification webhook failures return byte-identical 401 invalid_signature (zero config oracle)."""
     monkeypatch.setattr(PaymosWebhookView, "now_seconds", 1700000000)
     rf = RequestFactory()
     body = b'{"event_id":"evt_cfg","event_type":"invoice.paid"}'
-    sig = build_webhook_signature_header("whsec_any", 1700000000, body)
+    valid_sig = build_webhook_signature_header("whsec_any", 1700000000, body)
+    stale_sig = build_webhook_signature_header("whsec_any", 1699999000, body)
+    wrong_sig = "t=1700000000,v1=" + "0" * 64
 
-    for view_kwargs in [
-        {"webhook_secret": ""},
-        {"webhook_secret": "   "},
-        {"webhook_secret": "whsec_any", "tolerance_seconds": -5},
-    ]:
+    cases: list[tuple[dict[str, Any], dict[str, str]]] = [
+        # Internal config failures (missing secret, whitespace secret, invalid tolerance, invalid max_body_bytes)
+        ({"webhook_secret": ""}, {"HTTP_X_WEBHOOK_SIGNATURE": valid_sig}),
+        ({"webhook_secret": ""}, {}),
+        ({"webhook_secret": "   "}, {"HTTP_X_WEBHOOK_SIGNATURE": valid_sig}),
+        ({"webhook_secret": "whsec_any", "tolerance_seconds": -5}, {"HTTP_X_WEBHOOK_SIGNATURE": valid_sig}),
+        ({"webhook_secret": "whsec_any", "max_body_bytes": 0}, {"HTTP_X_WEBHOOK_SIGNATURE": valid_sig}),
+        ({"webhook_secret": "whsec_any", "max_body_bytes": -10}, {}),
+        ({"webhook_secret": "whsec_any", "max_body_bytes": False}, {}),
+        # Request-side auth failures (missing header, malformed header, stale timestamp, signature mismatch)
+        ({"webhook_secret": "whsec_any"}, {}),
+        ({"webhook_secret": "whsec_any"}, {"HTTP_X_WEBHOOK_SIGNATURE": "not-a-valid-header"}),
+        ({"webhook_secret": "whsec_any"}, {"HTTP_X_WEBHOOK_SIGNATURE": stale_sig}),
+        ({"webhook_secret": "whsec_any"}, {"HTTP_X_WEBHOOK_SIGNATURE": wrong_sig}),
+    ]
+
+    observed_bodies: set[bytes] = set()
+    for view_kwargs, extra_headers in cases:
         req = rf.post(
             "/paymos/webhook/",
             data=body,
             content_type="application/json",
-            HTTP_X_WEBHOOK_SIGNATURE=sig,
+            **extra_headers,
         )
         resp = PaymosWebhookView.as_view(**view_kwargs)(req)
-        assert resp.status_code == 401
-        data = json.loads(resp.content.decode("utf-8"))
-        assert data["error"]["code"] == "invalid_signature"
+        _assert_problem_details(
+            resp,
+            status=401,
+            code="invalid_signature",
+            title="Unauthorized",
+            detail="Invalid webhook signature.",
+        )
+        observed_bodies.add(resp.content)
         raw_text = resp.content.decode("utf-8")
-        for forbidden in ("empty_secret", "invalid_secret", "invalid_tolerance", "invalid_timestamp"):
+        for forbidden in (
+            "empty_secret",
+            "invalid_secret",
+            "invalid_tolerance",
+            "invalid_timestamp",
+            "invalid_configuration",
+            "missing_signature",
+            "malformed_header",
+            "timestamp_skew",
+            "signature_mismatch",
+        ):
             assert forbidden not in raw_text
+
+    # Every case must emit the exact same byte payload (no boolean config-presence oracle).
+    assert len(observed_bodies) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_title"),
+    [
+        (400, "Bad Request"),
+        (401, "Unauthorized"),
+        (403, "Forbidden"),
+        (405, "Method Not Allowed"),
+        (413, "Payload Too Large"),
+        (500, "Internal Server Error"),
+        (502, "Bad Gateway"),
+        (503, "Service Unavailable"),
+        (418, "Error"),
+    ],
+)
+def test_error_response_canonical_rfc9457_problem_details(status: int, expected_title: str) -> None:
+    resp = _error_response("sample_code", "Static safe detail.", status=status)
+    _assert_problem_details(
+        resp,
+        status=status,
+        code="sample_code",
+        title=expected_title,
+        detail="Static safe detail.",
+    )
+
+    custom_resp = _error_response("sample_code", "Static safe detail.", status=status, title="Custom Title")
+    _assert_problem_details(
+        custom_resp,
+        status=status,
+        code="sample_code",
+        title="Custom Title",
+        detail="Static safe detail.",
+    )
+
+
+def test_webhook_payload_error_never_leaks_exception_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WebhookPayloadError returns static RFC 9457 Problem Details and never leaks str(exc)."""
+    monkeypatch.setattr(PaymosWebhookView, "now_seconds", 1700000000)
+    rf = RequestFactory()
+    secret = "whsec_payload_test"
+    view = PaymosWebhookView.as_view(webhook_secret=secret)
+
+    # 1. Real signed bodies triggering invalid_utf8, invalid_json, and invalid_payload
+    for raw_body, expected_code, expected_detail in [
+        (b"\xff\xfe\xfd", "invalid_utf8", "Webhook request body must be valid UTF-8."),
+        (b"{not valid json", "invalid_json", "Webhook request body must be valid JSON."),
+        (b"[1,2,3]", "invalid_payload", "Webhook payload must be a JSON object."),
+    ]:
+        sig = build_webhook_signature_header(secret, 1700000000, raw_body)
+        req = rf.post(
+            "/paymos/webhook/",
+            data=raw_body,
+            content_type="application/json",
+            HTTP_X_WEBHOOK_SIGNATURE=sig,
+        )
+        resp = view(req)
+        _assert_problem_details(
+            resp,
+            status=400,
+            code=expected_code,
+            title="Bad Request",
+            detail=expected_detail,
+        )
+
+    # 2. Canary exception text & unknown reasons NEVER leak into the HTTP response body
+    canary_msg = "CANARY_SECRET_STACK_DETAIL_DO_NOT_LEAK_98765"
+    canary_reason = "canary_internal_reason_54321"
+    for exc_reason, expected_code, expected_detail in [
+        ("invalid_body", "invalid_body", "Webhook request body could not be read."),
+        ("invalid_utf8", "invalid_utf8", "Webhook request body must be valid UTF-8."),
+        ("invalid_json", "invalid_json", "Webhook request body must be valid JSON."),
+        ("invalid_payload", "invalid_payload", "Webhook payload must be a JSON object."),
+        (canary_reason, "invalid_payload", "Invalid webhook payload."),
+        ("", "invalid_payload", "Invalid webhook payload."),
+    ]:
+        def raise_payload_error(*args: Any, _reason: str = exc_reason, **kwargs: Any) -> dict[str, Any]:
+            raise WebhookPayloadError(canary_msg, reason=_reason)
+
+        monkeypatch.setattr(WebhookVerifier, "construct_event", raise_payload_error)
+        req = rf.post(
+            "/paymos/webhook/",
+            data=b"{}",
+            content_type="application/json",
+            HTTP_X_WEBHOOK_SIGNATURE="t=1700000000,v1=" + "a" * 64,
+        )
+        resp = view(req)
+        _assert_problem_details(
+            resp,
+            status=400,
+            code=expected_code,
+            title="Bad Request",
+            detail=expected_detail,
+        )
+        raw_text = resp.content.decode("utf-8")
+        assert canary_msg not in raw_text
+        assert canary_reason not in raw_text
+
+    # 3. Unknown WebhookVerificationError reason and message NEVER leak into HTTP 401
+    def raise_unknown_verification_error(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise WebhookVerificationError(canary_msg, reason=canary_reason)
+
+    monkeypatch.setattr(WebhookVerifier, "construct_event", raise_unknown_verification_error)
+    req_401 = rf.post(
+        "/paymos/webhook/",
+        data=b"{}",
+        content_type="application/json",
+        HTTP_X_WEBHOOK_SIGNATURE="t=1700000000,v1=" + "a" * 64,
+    )
+    resp_401 = view(req_401)
+    _assert_problem_details(
+        resp_401,
+        status=401,
+        code="invalid_signature",
+        title="Unauthorized",
+        detail="Invalid webhook signature.",
+    )
+    raw_401 = resp_401.content.decode("utf-8")
+    assert canary_msg not in raw_401
+    assert canary_reason not in raw_401
+
+
+def test_checkout_and_webhook_all_error_branches_rfc9457_and_no_leaks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every PaymosCheckoutView and PaymosWebhookView error path emits RFC 9457 Problem Details without leaks."""
+    secret = "sk_test_all_errors_secret"
+    default_site = Site.objects.get(is_default_site=True)
+    rf = RequestFactory()
+
+    def post_signed_checkout(
+        fields: dict[str, str],
+        *,
+        api_key: str = "pk_test_err",
+        project_id: str = "prj_err",
+    ) -> Any:
+        sig = CheckoutSigner.sign(
+            {
+                **fields,
+                "site_id": str(default_site.pk),
+                "project_id": project_id,
+            },
+            secret,
+        )
+        req = rf.post("/paymos/checkout/", {**fields, "paymos_sig": sig})
+        with override_settings(
+            PAYMOS_API_KEY=api_key,
+            PAYMOS_API_SECRET=secret,
+            PAYMOS_PROJECT_ID=project_id,
+        ):
+            return PaymosCheckoutView.as_view()(req)
+
+    base_fields = {
+        "amount": "25.00",
+        "currency": "USD",
+        "network": "",
+        "description": "Error Branch Test",
+        "order_id_prefix": "err",
+    }
+
+    # Checkout 400 validation errors
+    _assert_problem_details(
+        post_signed_checkout({**base_fields, "amount": "0.00"}),
+        status=400,
+        code="invalid_amount",
+        title="Bad Request",
+    )
+    _assert_problem_details(
+        post_signed_checkout({**base_fields, "currency": "BTC"}),
+        status=400,
+        code="unsupported_currency",
+        title="Bad Request",
+    )
+    _assert_problem_details(
+        post_signed_checkout({**base_fields, "currency": "USDT", "network": "DOGECHAIN"}),
+        status=400,
+        code="unsupported_network",
+        title="Bad Request",
+    )
+
+    # Checkout 503 not_configured
+    _assert_problem_details(
+        post_signed_checkout(base_fields, api_key="", project_id="prj_err"),
+        status=503,
+        code="not_configured",
+        title="Service Unavailable",
+    )
+
+    # Checkout 400 checkout_configuration_error & 502 upstream_error must not leak exception text
+    canary_cfg = "CANARY_CHECKOUT_CONFIG_LEAK_111"
+    canary_up = "CANARY_CHECKOUT_UPSTREAM_LEAK_222"
+
+    class FailingClient:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def __enter__(self) -> FailingClient:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def create_invoice(self, **kwargs: Any) -> dict[str, Any]:
+            raise self._exc
+
+    monkeypatch.setattr(
+        PaymosCheckoutView,
+        "get_client",
+        lambda self, req, cfg: FailingClient(PaymosConfigurationError(canary_cfg)),
+    )
+    resp_cfg_err = post_signed_checkout(base_fields)
+    _assert_problem_details(
+        resp_cfg_err,
+        status=400,
+        code="checkout_configuration_error",
+        title="Bad Request",
+    )
+    assert canary_cfg not in resp_cfg_err.content.decode("utf-8")
+
+    monkeypatch.setattr(
+        PaymosCheckoutView,
+        "get_client",
+        lambda self, req, cfg: FailingClient(PaymosApiError(500, canary_up)),
+    )
+    resp_up_err = post_signed_checkout(base_fields)
+    _assert_problem_details(resp_up_err, status=502, code="upstream_error", title="Bad Gateway")
+    assert canary_up not in resp_up_err.content.decode("utf-8")
+
+    monkeypatch.setattr(
+        PaymosCheckoutView,
+        "get_client",
+        lambda self, req, cfg: FailingClient(PaymosError(canary_up)),
+    )
+    resp_gen_err = post_signed_checkout(base_fields)
+    _assert_problem_details(resp_gen_err, status=502, code="upstream_error", title="Bad Gateway")
+    assert canary_up not in resp_gen_err.content.decode("utf-8")
+
+    # Webhook invalid max_body_bytes fails closed with uniform 401 invalid_signature (no unauthenticated 500 config leak)
+    req_bad_cfg = rf.post("/paymos/webhook/", data=b"{}", content_type="application/json")
+    resp_bad_cfg = PaymosWebhookView.as_view(webhook_secret="whsec_x", max_body_bytes=0)(req_bad_cfg)
+    _assert_problem_details(
+        resp_bad_cfg,
+        status=401,
+        code="invalid_signature",
+        title="Unauthorized",
+        detail="Invalid webhook signature.",
+    )
+    assert "invalid_configuration" not in resp_bad_cfg.content.decode("utf-8")
+
+    # Webhook missing_signature and malformed_header fail closed with uniform 401 invalid_signature
+    monkeypatch.setattr(PaymosWebhookView, "now_seconds", 1700000000)
+    webhook_view = PaymosWebhookView.as_view(webhook_secret="whsec_x")
+    resp_missing_sig = webhook_view(rf.post("/paymos/webhook/", data=b"{}", content_type="application/json"))
+    _assert_problem_details(
+        resp_missing_sig,
+        status=401,
+        code="invalid_signature",
+        title="Unauthorized",
+        detail="Invalid webhook signature.",
+    )
+    resp_malformed_sig = webhook_view(
+        rf.post(
+            "/paymos/webhook/",
+            data=b"{}",
+            content_type="application/json",
+            HTTP_X_WEBHOOK_SIGNATURE="not-a-valid-header",
+        )
+    )
+    _assert_problem_details(
+        resp_malformed_sig,
+        status=401,
+        code="invalid_signature",
+        title="Unauthorized",
+        detail="Invalid webhook signature.",
+    )
+    assert resp_bad_cfg.content == resp_missing_sig.content == resp_malformed_sig.content
+
+    # Webhook 500 webhook_handler_error must not leak receiver exception text
+    canary_handler = "CANARY_SIGNAL_HANDLER_CRASH_333"
+    valid_body = b'{"event_id":"evt_boom","event_type":"invoice.paid"}'
+    valid_sig = build_webhook_signature_header("whsec_x", 1700000000, valid_body)
+
+    def crashing_receiver(sender: Any, **kwargs: Any) -> None:
+        raise RuntimeError(canary_handler)
+
+    paymos_webhook_verified.connect(crashing_receiver)
+    try:
+        resp_500 = webhook_view(
+            rf.post(
+                "/paymos/webhook/",
+                data=valid_body,
+                content_type="application/json",
+                HTTP_X_WEBHOOK_SIGNATURE=valid_sig,
+            )
+        )
+        _assert_problem_details(
+            resp_500,
+            status=500,
+            code="webhook_handler_error",
+            title="Internal Server Error",
+            detail="Webhook processing failed.",
+        )
+        assert canary_handler not in resp_500.content.decode("utf-8")
+    finally:
+        paymos_webhook_verified.disconnect(crashing_receiver)
 
 
 def test_conf_non_ascii_digit_falls_back_safely() -> None:

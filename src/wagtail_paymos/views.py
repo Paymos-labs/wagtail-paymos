@@ -49,9 +49,23 @@ logger = logging.getLogger(__name__)
 
 _MAX_CONTENT_LENGTH_SIGNIFICANT_DIGITS = 18
 _SAFE_ORDER_PREFIX_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_INTERNAL_CONFIG_REASONS = frozenset(
-    {"empty_secret", "invalid_secret", "invalid_tolerance", "invalid_timestamp"}
-)
+_HTTP_REASON_PHRASES: dict[int, str] = {
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    405: "Method Not Allowed",
+    413: "Payload Too Large",
+    500: "Internal Server Error",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+}
+_WEBHOOK_PAYLOAD_ERRORS: dict[str, tuple[str, str]] = {
+    "invalid_body": ("invalid_body", "Webhook request body could not be read."),
+    "invalid_utf8": ("invalid_utf8", "Webhook request body must be valid UTF-8."),
+    "invalid_json": ("invalid_json", "Webhook request body must be valid JSON."),
+    "invalid_payload": ("invalid_payload", "Webhook payload must be a JSON object."),
+}
+_DEFAULT_WEBHOOK_PAYLOAD_ERROR: tuple[str, str] = ("invalid_payload", "Invalid webhook payload.")
 
 
 def _read_bounded_request_body(
@@ -116,9 +130,27 @@ def _read_bounded_request_body(
     return raw_bytes, None, None
 
 
-def _error_response(code: str, message: str, status: int) -> JsonResponse:
-    response = JsonResponse({"error": {"code": code, "message": message}}, status=status)
+def _error_response(
+    code: str,
+    detail: str,
+    status: int,
+    *,
+    title: str | None = None,
+) -> JsonResponse:
+    resolved_title = title if title else _HTTP_REASON_PHRASES.get(status, "Error")
+    response = JsonResponse(
+        {
+            "type": f"https://paymos.io/docs/errors/codes#{code}",
+            "title": resolved_title,
+            "status": status,
+            "detail": detail,
+            "code": code,
+        },
+        status=status,
+        content_type="application/problem+json; charset=utf-8",
+    )
     response["X-Content-Type-Options"] = "nosniff"
+    response["Cache-Control"] = "no-store"
     return response
 
 
@@ -325,10 +357,11 @@ class PaymosWebhookView(View):
         )
 
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+            logger.error("Paymos webhook misconfigured: max_body_bytes must be a positive integer.")
             return _error_response(
-                "invalid_configuration",
-                "Webhook endpoint is not properly configured.",
-                status=500,
+                "invalid_signature",
+                "Invalid webhook signature.",
+                status=401,
             )
 
         # Reject oversized Content-Length before reading body (guarded against digit-limit DoS).
@@ -350,7 +383,7 @@ class PaymosWebhookView(View):
                         status=413,
                     )
 
-        raw_bytes, read_err_code, read_err_status = _read_bounded_request_body(request, max_bytes)
+        raw_bytes, _read_err_code, read_err_status = _read_bounded_request_body(request, max_bytes)
         if raw_bytes is None:
             if read_err_status == 413:
                 return _error_response(
@@ -359,9 +392,9 @@ class PaymosWebhookView(View):
                     status=413,
                 )
             return _error_response(
-                read_err_code or "invalid_body",
+                "invalid_body",
                 "Webhook request body could not be read.",
-                status=read_err_status or 400,
+                status=400,
             )
 
         resolved_now: int | None
@@ -381,18 +414,19 @@ class PaymosWebhookView(View):
             )
         except WebhookVerificationError as exc:
             logger.warning("Paymos webhook verification failed: %s", exc.reason)
-            public_code = (
-                "invalid_signature"
-                if (not exc.reason or exc.reason in _INTERNAL_CONFIG_REASONS)
-                else exc.reason
-            )
             return _error_response(
-                public_code,
+                "invalid_signature",
                 "Invalid webhook signature.",
                 status=401,
             )
         except WebhookPayloadError as exc:
-            return _error_response(exc.reason, str(exc), status=400)
+            public_code, public_detail = (
+                _WEBHOOK_PAYLOAD_ERRORS.get(exc.reason, _DEFAULT_WEBHOOK_PAYLOAD_ERROR)
+                if isinstance(exc.reason, str)
+                else _DEFAULT_WEBHOOK_PAYLOAD_ERROR
+            )
+            logger.warning("Paymos webhook payload rejected: %s", public_code)
+            return _error_response(public_code, public_detail, status=400)
 
         raw_event_id = payload.get("event_id")
         raw_event_type = payload.get("event_type")

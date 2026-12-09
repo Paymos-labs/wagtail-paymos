@@ -5,6 +5,17 @@ All notable changes to `wagtail-paymos` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-09
+
+### Security
+
+- Prevented `PaymosWebhookView` from returning raw `WebhookPayloadError` exception text (`str(exc)`) in HTTP 400 responses; payload failures now map strictly through a static code/detail allowlist.
+- Eliminated unauthenticated webhook configuration leaks and secret-presence oracles in `PaymosWebhookView`: all pre-verification failures (`WebhookVerificationError` and invalid `max_body_bytes` configuration) now fail closed with a uniform HTTP `401` (`code: "invalid_signature"`, `detail: "Invalid webhook signature."`) while logging diagnostics server-side only.
+
+### Changed
+
+- Updated `PaymosCheckoutView` and `PaymosWebhookView` error responses to canonical RFC 9457 Problem Details (`application/problem+json; charset=utf-8`) with `{type, title, status, detail, code}`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+
 ## [1.0.0] - 2026-12-09
 
 ### Added
