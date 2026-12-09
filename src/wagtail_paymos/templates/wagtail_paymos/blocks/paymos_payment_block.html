@@ -1,0 +1,16 @@
+{% if paymos_ready %}
+<form method="post" action="{{ checkout_url }}" class="wagtail-paymos-checkout-form">
+  {% csrf_token %}
+  <input type="hidden" name="amount" value="{{ amount }}">
+  <input type="hidden" name="currency" value="{{ currency }}">
+  {% if network %}<input type="hidden" name="network" value="{{ network }}">{% endif %}
+  {% if description %}<input type="hidden" name="description" value="{{ description }}">{% endif %}
+  {% if order_id_prefix %}<input type="hidden" name="order_id_prefix" value="{{ order_id_prefix }}">{% endif %}
+  <input type="hidden" name="paymos_sig" value="{{ paymos_sig }}">
+  <button type="submit" class="wagtail-paymos-pay-button">{{ button_label }}</button>
+</form>
+{% else %}
+<div class="wagtail-paymos-checkout-unavailable" role="status" aria-disabled="true">
+  <button type="button" class="wagtail-paymos-pay-button" disabled>{{ button_label }}</button>
+</div>
+{% endif %}

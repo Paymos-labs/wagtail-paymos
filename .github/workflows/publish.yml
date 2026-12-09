@@ -1,0 +1,63 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify release tag matches pyproject.toml version
+        run: |
+          python -c "import os, pathlib, tomllib; expected = os.environ['GITHUB_REF_NAME'].removeprefix('v'); actual = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; assert actual == expected, f'tag {expected} != pyproject {actual}'"
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Verify no pending migrations and run pytest
+        run: |
+          python -c "import os, django; os.environ['DJANGO_SETTINGS_MODULE']='tests.settings'; django.setup(); from django.core.management import call_command; call_command('makemigrations', 'wagtail_paymos', check=True, dry_run=True)"
+          pytest -v
+      - name: Build wheel and sdist
+        run: |
+          python -m build
+          python -m twine check dist/*
+      - name: Smoke test built wheel in isolation
+        run: |
+          EXPECTED_VERSION=$(python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])")
+          python -m venv /tmp/wagtail-paymos-smoke
+          /tmp/wagtail-paymos-smoke/bin/python -m pip install --disable-pip-version-check dist/*.whl
+          cd /tmp
+          /tmp/wagtail-paymos-smoke/bin/python -c "import importlib.metadata, wagtail_paymos; expected = '${EXPECTED_VERSION}'; assert wagtail_paymos.__version__ == expected; assert importlib.metadata.version('wagtail-paymos') == expected"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package
+          path: dist/
+          if-no-files-found: error
+
+  pypi:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

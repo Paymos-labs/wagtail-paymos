@@ -1,0 +1,90 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wagtail-paymos"
+version = "1.0.0"
+description = "Official Paymos custodial crypto payment integration for Wagtail 6+ CMS"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Paymos Labs", email = "support@paymos.io" },
+]
+dependencies = [
+  "Django>=4.2",
+  "wagtail>=6.0",
+  "httpx>=0.27",
+]
+keywords = [
+  "wagtail",
+  "django",
+  "cms",
+  "paymos",
+  "payments",
+  "ecommerce",
+  "crypto",
+  "stablecoins",
+  "usdt",
+  "usdc",
+  "xaut",
+  "webhooks",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Web Environment",
+  "Framework :: Wagtail",
+  "Framework :: Wagtail :: 6",
+  "Framework :: Wagtail :: 7",
+  "Framework :: Django",
+  "Framework :: Django :: 4.2",
+  "Framework :: Django :: 5.0",
+  "Framework :: Django :: 5.1",
+  "Framework :: Django :: 5.2",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Internet :: WWW/HTTP :: Site Management",
+  "Topic :: Office/Business :: Financial",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-django>=4.8",
+  "build>=1.2.1",
+  "twine>=6.1.0",
+]
+
+[project.urls]
+Homepage = "https://paymos.io/docs/server-sdks"
+Documentation = "https://paymos.io/docs/overview"
+Repository = "https://github.com/Paymos-labs/wagtail-paymos"
+Issues = "https://github.com/Paymos-labs/wagtail-paymos/issues"
+Changelog = "https://github.com/Paymos-labs/wagtail-paymos/blob/main/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wagtail_paymos"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+  "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.settings"
+pythonpath = ["src", "."]
+testpaths = ["tests"]

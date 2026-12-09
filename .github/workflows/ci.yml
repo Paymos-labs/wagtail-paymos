@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Compile check
+        run: python -m compileall -q src tests
+      - name: Verify no pending Django migrations
+        run: python -c "import os, django; os.environ['DJANGO_SETTINGS_MODULE']='tests.settings'; django.setup(); from django.core.management import call_command; call_command('makemigrations', 'wagtail_paymos', check=True, dry_run=True)"
+      - name: Run pytest suite against real Wagtail and Django
+        run: pytest -v
+      - name: Build and check distributions
+        run: |
+          python -m build
+          python -m twine check dist/*
+      - name: Smoke test built wheel in isolation
+        run: |
+          EXPECTED_VERSION=$(python -c "import pathlib, re; m = re.search(r'^version\s*=\s*\"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(encoding='utf-8'), re.M); assert m; print(m.group(1))")
+          python -m venv /tmp/wagtail-paymos-smoke
+          /tmp/wagtail-paymos-smoke/bin/python -m pip install --disable-pip-version-check dist/*.whl
+          cd /tmp
+          /tmp/wagtail-paymos-smoke/bin/python -c "import importlib.metadata, wagtail_paymos; expected = '${EXPECTED_VERSION}'; assert wagtail_paymos.__version__ == expected; assert importlib.metadata.version('wagtail-paymos') == expected"
