@@ -38,10 +38,12 @@ from wagtail_paymos.models import PaymosSettings, PaymosSettingsForm
 from wagtail_paymos.signals import paymos_webhook_verified
 from wagtail_paymos.signing import (
     CheckoutSigner,
+    WebhookEnvironmentMismatchError,
     WebhookPayloadError,
     WebhookVerificationError,
     WebhookVerifier,
     build_webhook_signature_header,
+    sign_webhook_payload,
 )
 from wagtail_paymos.views import PaymosCheckoutView, PaymosWebhookView, _error_response
 
@@ -374,6 +376,11 @@ def test_checkout_view_e2e_tamper_valid_redirect_and_bad_payment_url(monkeypatch
         resp_bad_url = client.post("/paymos/checkout/", post_data)
         _assert_problem_details(resp_bad_url, status=502, code="invalid_payment_url", title="Bad Gateway")
 
+        # 5. External HTTPS payment_url outside Paymos checkout hosts -> 502 Bad Gateway
+        next_payment_url["value"] = "https://evil.example/pay"
+        resp_evil_url = client.post("/paymos/checkout/", post_data)
+        _assert_problem_details(resp_evil_url, status=502, code="invalid_payment_url", title="Bad Gateway")
+
 
 def test_webhook_view_e2e_size_cap_auth_and_signal(monkeypatch: pytest.MonkeyPatch) -> None:
     received_events: list[dict[str, Any]] = []
@@ -403,12 +410,13 @@ def test_webhook_view_e2e_size_cap_auth_and_signal(monkeypatch: pytest.MonkeyPat
 
         canonical_body = (
             b'{"event_id":"evt_123","event_type":"invoice.paid","version":1,'
-            b'"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}'
+            b'"occurred_at":1700000000,"data":{"invoice_id":"inv_123","is_test":true}}'
         )
+        canonical_sig = sign_webhook_payload("whsec_test_secret", 1700000000, canonical_body)
         canonical_header = (
             "t=1700000000,"
             "v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,"
-            "v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b"
+            f"v1={canonical_sig}"
         )
 
         # 1. Missing secret -> 401 without leaking internal config reason
@@ -1110,4 +1118,122 @@ def test_conf_non_ascii_digit_falls_back_safely() -> None:
         assert cfg.timeout_seconds == 15
         assert cfg.webhook_tolerance_seconds == 300
         assert cfg.max_webhook_body_bytes == 1_048_576
+
+
+def test_webhook_environment_parity_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R10-A4-07: enforce api_key vs whsec_live_/whsec_test_ and strict boolean data.is_test before signal dispatch."""
+    monkeypatch.setattr(PaymosWebhookView, "now_seconds", 1700000000)
+    site = Site.objects.get(is_default_site=True)
+    rf = RequestFactory()
+    received: list[dict[str, Any]] = []
+
+    def listener(sender: Any, payload: Any, **kwargs: Any) -> None:
+        received.append(payload)
+
+    paymos_webhook_verified.connect(listener)
+    try:
+        # 1. Config helper validates expected environment and rejects conflicting prefixes
+        with override_settings(PAYMOS_API_KEY="pk_live_1", PAYMOS_WEBHOOK_SECRET="whsec_live_1"):
+            assert resolve_paymos_config(site=site).expected_webhook_is_test() is False
+        with override_settings(PAYMOS_API_KEY="pk_test_1", PAYMOS_WEBHOOK_SECRET="whsec_test_1"):
+            assert resolve_paymos_config(site=site).expected_webhook_is_test() is True
+        with override_settings(PAYMOS_API_KEY="", PAYMOS_WEBHOOK_SECRET="whsec_unprefixed"):
+            assert resolve_paymos_config(site=site).expected_webhook_is_test() is None
+        with override_settings(PAYMOS_API_KEY="pk_live_1", PAYMOS_WEBHOOK_SECRET="whsec_test_1"):
+            with pytest.raises(WebhookEnvironmentMismatchError):
+                resolve_paymos_config(site=site).expected_webhook_is_test()
+
+        live_body = (
+            b'{"event_id":"evt_live_1","event_type":"invoice.paid","version":1,'
+            b'"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":false}}'
+        )
+        sandbox_body = (
+            b'{"event_id":"evt_test_1","event_type":"invoice.paid","version":1,'
+            b'"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}'
+        )
+
+        # 2. Live credentials + is_test: false -> 200 and signal dispatched
+        with override_settings(PAYMOS_API_KEY="pk_live_prod", PAYMOS_WEBHOOK_SECRET="whsec_live_prod"):
+            req_ok = rf.post(
+                "/paymos/webhook/",
+                data=live_body,
+                content_type="application/json",
+                HTTP_X_WEBHOOK_SIGNATURE=build_webhook_signature_header("whsec_live_prod", 1700000000, live_body),
+            )
+            resp_ok = PaymosWebhookView.as_view()(req_ok)
+            assert resp_ok.status_code == 200
+            assert len(received) == 1
+
+            # 3. Sandbox event (is_test: true) against Live credentials -> 403 environment_mismatch before signal
+            req_cross = rf.post(
+                "/paymos/webhook/",
+                data=sandbox_body,
+                content_type="application/json",
+                HTTP_X_WEBHOOK_SIGNATURE=build_webhook_signature_header("whsec_live_prod", 1700000000, sandbox_body),
+            )
+            resp_cross = PaymosWebhookView.as_view()(req_cross)
+            _assert_problem_details(resp_cross, status=403, code="environment_mismatch", title="Forbidden")
+            assert len(received) == 1
+
+        # 4. Conflicting api_key (pk_live_) vs webhook_secret (whsec_test_) -> 403 regardless of is_test
+        with override_settings(PAYMOS_API_KEY="pk_live_prod", PAYMOS_WEBHOOK_SECRET="whsec_test_conflict"):
+            for candidate in (live_body, sandbox_body):
+                req_conflict = rf.post(
+                    "/paymos/webhook/",
+                    data=candidate,
+                    content_type="application/json",
+                    HTTP_X_WEBHOOK_SIGNATURE=build_webhook_signature_header("whsec_test_conflict", 1700000000, candidate),
+                )
+                resp_conflict = PaymosWebhookView.as_view()(req_conflict)
+                _assert_problem_details(resp_conflict, status=403, code="environment_mismatch", title="Forbidden")
+                assert "whsec_test_conflict" not in resp_conflict.content.decode("utf-8")
+                assert len(received) == 1
+
+        # 5. Missing, null, string, integer, or non-object data.is_test -> 403 environment_mismatch
+        with override_settings(PAYMOS_API_KEY="pk_test_1", PAYMOS_WEBHOOK_SECRET="whsec_test_1"):
+            for bad_body in (
+                b'{"event_id":"evt_m","event_type":"invoice.paid","data":{"invoice_id":"inv_1"}}',
+                b'{"event_id":"evt_n","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":null}}',
+                b'{"event_id":"evt_s1","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":"true"}}',
+                b'{"event_id":"evt_s0","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":"false"}}',
+                b'{"event_id":"evt_i1","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":1}}',
+                b'{"event_id":"evt_i0","event_type":"invoice.paid","data":{"invoice_id":"inv_1","is_test":0}}',
+                b'{"event_id":"evt_nodata","event_type":"invoice.paid"}',
+            ):
+                req_bad = rf.post(
+                    "/paymos/webhook/",
+                    data=bad_body,
+                    content_type="application/json",
+                    HTTP_X_WEBHOOK_SIGNATURE=build_webhook_signature_header("whsec_test_1", 1700000000, bad_body),
+                )
+                resp_bad = PaymosWebhookView.as_view()(req_bad)
+                _assert_problem_details(resp_bad, status=403, code="environment_mismatch", title="Forbidden")
+                assert len(received) == 1
+
+        # 6. Live api_key + generic unprefixed whsec_* enforces live environment
+        with override_settings(PAYMOS_API_KEY="pk_live_prod", PAYMOS_WEBHOOK_SECRET="whsec_generic_only"):
+            req_gen_bad = rf.post(
+                "/paymos/webhook/",
+                data=sandbox_body,
+                content_type="application/json",
+                HTTP_X_WEBHOOK_SIGNATURE=build_webhook_signature_header("whsec_generic_only", 1700000000, sandbox_body),
+            )
+            _assert_problem_details(
+                PaymosWebhookView.as_view()(req_gen_bad),
+                status=403,
+                code="environment_mismatch",
+                title="Forbidden",
+            )
+            assert len(received) == 1
+
+            req_gen_ok = rf.post(
+                "/paymos/webhook/",
+                data=live_body,
+                content_type="application/json",
+                HTTP_X_WEBHOOK_SIGNATURE=build_webhook_signature_header("whsec_generic_only", 1700000000, live_body),
+            )
+            assert PaymosWebhookView.as_view()(req_gen_ok).status_code == 200
+            assert len(received) == 2
+    finally:
+        paymos_webhook_verified.disconnect(listener)
 

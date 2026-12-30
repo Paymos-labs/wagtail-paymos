@@ -114,12 +114,25 @@ def test_ssrf_base_url_blocks_unsafe_targets(bad_url: str) -> None:
 
 def test_payment_url_validation() -> None:
     assert is_valid_payment_url("https://pay.paymos.io/i/inv_123?lang=en") is True
+    assert is_valid_payment_url("https://checkout.paymos.io/invoice/inv_123") is True
+    assert is_valid_payment_url("https://pay.paymos.io:443/i/inv_123") is True
+    assert is_valid_payment_url("https://checkout.paymos.io:443/invoice/inv_123") is True
     assert is_valid_payment_url("http://pay.paymos.io/i/inv_123") is False
     assert is_valid_payment_url("javascript:alert(1)") is False
+    assert is_valid_payment_url("https://evil.example/pay") is False
+    assert is_valid_payment_url("https://evil.paymos.io/i/inv_123") is False
+    assert is_valid_payment_url("https://pay.paymos.io.evil.com/i/inv_123") is False
+    assert is_valid_payment_url("https://pay.paymos.io./i/inv_123") is False
+    assert is_valid_payment_url("https://pay.paymos.io:8443/i/inv_123") is False
+    assert is_valid_payment_url("https://pay.paymos.io:0443/i/inv_123") is False
+    assert is_valid_payment_url("https://1.1.1.1/i/inv_123") is False
     assert is_valid_payment_url("https://127.0.0.1/i/inv_123") is False
     assert is_valid_payment_url("https://169.254.169.254/latest/meta-data") is False
     assert is_valid_payment_url("https://user:pass@pay.paymos.io/i/inv_123") is False
+    assert is_valid_payment_url("https://pay.paymos.io@evil.example/i/inv_123") is False
     assert is_valid_payment_url("https://pay.paymos.io/i/inv_123\r\n") is False
+    assert is_valid_payment_url("https://pay.paymos.io\\evil.example/i/inv_123") is False
+    assert is_valid_payment_url(" https://pay.paymos.io/i/inv_123") is False
 
 
 @pytest.mark.parametrize(
@@ -218,10 +231,12 @@ def test_client_create_get_list_invoices_and_get_balances() -> None:
 
 
 def test_client_validation_errors_and_bad_payment_url() -> None:
+    returned_url = {"value": "http://pay.paymos.io/i/inv_bad"}
+
     def bad_url_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             201,
-            json={"invoice_id": "inv_bad", "payment_url": "http://pay.paymos.io/i/inv_bad"},
+            json={"invoice_id": "inv_bad", "payment_url": returned_url["value"]},
         )
 
     with PaymosClient(
@@ -243,6 +258,11 @@ def test_client_validation_errors_and_bad_payment_url() -> None:
             )
         with pytest.raises(PaymosInvalidPaymentUrlError):
             client.create_invoice(amount="10.00", currency="USD", external_order_id="ord-1")
+
+        # External HTTPS host outside checkout.paymos.io / pay.paymos.io must also fail closed.
+        returned_url["value"] = "https://evil.example/pay/inv_bad"
+        with pytest.raises(PaymosInvalidPaymentUrlError):
+            client.create_invoice(amount="10.00", currency="USD", external_order_id="ord-2")
 
 
 def test_client_secret_redaction_in_repr_and_errors() -> None:

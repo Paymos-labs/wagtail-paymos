@@ -20,6 +20,7 @@ from .constants import (
     PAYMOS_BASE_URL,
     is_supported_currency,
 )
+from .signing import resolve_expected_webhook_is_test
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,27 @@ class ResolvedPaymosConfig:
             f"timeout_seconds={self.timeout_seconds!r}, "
             f"base_url={self.base_url!r})"
         )
+
+    def expected_webhook_is_test(self, *, webhook_secret: str | None = None) -> bool | None:
+        """Resolve and validate expected webhook ``data.is_test`` from configured credentials.
+
+        Raises :class:`~wagtail_paymos.signing.WebhookEnvironmentMismatchError` when an
+        explicit ``whsec_live_*``/``whsec_test_*`` secret conflicts with ``api_key``.
+        """
+        effective_secret = self.webhook_secret if webhook_secret is None else webhook_secret
+        return resolve_expected_webhook_is_test(
+            api_key=self.api_key,
+            webhook_secret=effective_secret,
+        )
+
+
+def validate_webhook_environment_config(
+    config: ResolvedPaymosConfig,
+    *,
+    webhook_secret: str | None = None,
+) -> bool | None:
+    """Validate and return expected ``data.is_test`` for a resolved Wagtail Paymos config."""
+    return config.expected_webhook_is_test(webhook_secret=webhook_secret)
 
 
 def _get_django_setting_value(name: str, dict_key: str) -> Any:

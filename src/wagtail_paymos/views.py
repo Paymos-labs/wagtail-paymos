@@ -40,9 +40,11 @@ from .signals import paymos_webhook_verified
 from .signing import (
     PAYMOS_WEBHOOK_SIGNATURE_HEADER,
     CheckoutSigner,
+    WebhookEnvironmentMismatchError,
     WebhookPayloadError,
     WebhookVerificationError,
     WebhookVerifier,
+    verify_webhook_environment_parity,
 )
 
 logger = logging.getLogger(__name__)
@@ -329,6 +331,7 @@ class PaymosWebhookView(View):
     http_method_names = ["post"]
 
     webhook_secret: str | None = None
+    api_key: str | None = None
     tolerance_seconds: int | None = None
     max_body_bytes: int | None = None
     now_seconds: int | Callable[[], int] | None = None
@@ -427,6 +430,21 @@ class PaymosWebhookView(View):
             )
             logger.warning("Paymos webhook payload rejected: %s", public_code)
             return _error_response(public_code, public_detail, status=400)
+
+        effective_api_key = config.api_key if self.api_key is None else self.api_key
+        try:
+            verify_webhook_environment_parity(
+                payload,
+                api_key=effective_api_key,
+                webhook_secret=secret,
+            )
+        except WebhookEnvironmentMismatchError:
+            logger.warning("Paymos webhook rejected: environment mismatch.")
+            return _error_response(
+                "environment_mismatch",
+                "Webhook event environment does not match configured Paymos credentials.",
+                status=403,
+            )
 
         raw_event_id = payload.get("event_id")
         raw_event_type = payload.get("event_type")

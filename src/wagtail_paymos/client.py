@@ -49,6 +49,7 @@ _MAX_PRODUCT_DESCRIPTION_SCALARS = 2000
 
 _INVOICE_STATUS_SET = frozenset(INVOICE_STATUSES)
 _REFUND_MODE_SET = frozenset({"full", "overpayment"})
+_ALLOWED_PAYMENT_HOSTS = frozenset({"checkout.paymos.io", "pay.paymos.io"})
 
 _NON_NEGATIVE_DECIMAL_RE = re.compile(r"^(?:0|[1-9]\d{0,19})(?:\.\d{1,18})?$", re.ASCII)
 _POSITIVE_DIGIT_RE = re.compile(r"[1-9]", re.ASCII)
@@ -417,8 +418,9 @@ def normalize_base_url(raw_url: str) -> str:
 def is_valid_payment_url(raw_url: str) -> bool:
     """Strictly validate a hosted Paymos ``payment_url`` before redirecting a payer.
 
-    Requires ``https://`` with a valid public hostname/IP, no embedded credentials,
-    and no control characters, backslashes, or whitespace.
+    Requires ``https://`` with host strictly in ``{"checkout.paymos.io", "pay.paymos.io"}``,
+    no embedded credentials, no non-443 port, and no control characters, backslashes,
+    or whitespace.
     """
     if not isinstance(raw_url, str) or not raw_url:
         return False
@@ -430,8 +432,25 @@ def is_valid_payment_url(raw_url: str) -> bool:
         return False
 
     after_scheme = raw_url[len("https://") :]
-    delimiter_positions = [idx for idx in (after_scheme.find("/"), after_scheme.find("?"), after_scheme.find("#")) if idx != -1]
+    delimiter_positions = [
+        idx for idx in (after_scheme.find("/"), after_scheme.find("?"), after_scheme.find("#")) if idx != -1
+    ]
     raw_authority = after_scheme if not delimiter_positions else after_scheme[: min(delimiter_positions)]
+    if not raw_authority or "@" in raw_authority or "%" in raw_authority:
+        return False
+    if "[" in raw_authority or "]" in raw_authority:
+        return False
+
+    match = _UNBRACKETED_AUTHORITY_RE.fullmatch(raw_authority)
+    if match is None:
+        return False
+    raw_host, raw_port = match.group(1), match.group(2)
+    if raw_port is not None and raw_port != "443":
+        return False
+
+    host = raw_host.lower()
+    if host not in _ALLOWED_PAYMENT_HOSTS:
+        return False
 
     try:
         parsed = urlsplit(raw_url)
@@ -443,8 +462,12 @@ def is_valid_payment_url(raw_url: str) -> bool:
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
+    if (parsed.hostname or "").lower() != host:
+        return False
+    if parsed_port is not None and parsed_port != 443:
+        return False
 
-    return _validate_public_https_authority(raw_authority, (parsed.hostname or "").lower(), parsed_port)
+    return True
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:

@@ -53,6 +53,19 @@ class WebhookPayloadError(ValueError):
         self.reason = reason
 
 
+class WebhookEnvironmentMismatchError(ValueError):
+    """Raised when webhook credentials or event ``data.is_test`` disagree on environment."""
+
+    def __init__(
+        self,
+        message: str = "Webhook event environment does not match configured Paymos credentials.",
+        *,
+        reason: str = "environment_mismatch",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class SignedRequest:
     """Result of canonical Paymos HMAC-SHA256 request signing."""
@@ -604,6 +617,86 @@ def verify_webhook_signature_detailed(
         signature_count=len(parsed.signatures),
         skew_seconds=skew,
     )
+
+
+def expected_is_test_from_api_key(api_key: str | None) -> bool | None:
+    """Resolve expected ``is_test`` boolean from a Paymos API key prefix."""
+    if not isinstance(api_key, str):
+        return None
+    trimmed = api_key.strip()
+    if trimmed.startswith(("pk_live_", "rk_live_")):
+        return False
+    if trimmed.startswith(("pk_test_", "rk_test_")):
+        return True
+    return None
+
+
+def expected_is_test_from_webhook_secret(secret: str | None) -> bool | None:
+    """Resolve expected ``is_test`` boolean from an explicit ``whsec_live_``/``whsec_test_`` prefix."""
+    if not isinstance(secret, str):
+        return None
+    trimmed = secret.strip()
+    if trimmed.startswith("whsec_live_"):
+        return False
+    if trimmed.startswith("whsec_test_"):
+        return True
+    return None
+
+
+def resolve_expected_webhook_is_test(
+    *,
+    api_key: str | None = None,
+    webhook_secret: str | None = None,
+) -> bool | None:
+    """Resolve expected ``data.is_test`` from ``api_key`` and ``webhook_secret`` prefixes.
+
+    Raises :class:`WebhookEnvironmentMismatchError` when both specify conflicting
+    environments (e.g., ``pk_live_*`` paired with ``whsec_test_*``).
+    """
+    key_is_test = expected_is_test_from_api_key(api_key)
+    secret_is_test = expected_is_test_from_webhook_secret(webhook_secret)
+    if key_is_test is not None and secret_is_test is not None and key_is_test is not secret_is_test:
+        raise WebhookEnvironmentMismatchError(
+            "Configured webhook signing secret environment conflicts with API key environment."
+        )
+    return key_is_test if key_is_test is not None else secret_is_test
+
+
+def verify_webhook_environment_parity(
+    payload: Mapping[str, Any],
+    *,
+    api_key: str | None = None,
+    webhook_secret: str | None = None,
+) -> bool | None:
+    """Enforce credential prefix parity and strict boolean ``data.is_test`` matching.
+
+    Returns the resolved expected ``is_test`` boolean (or ``None`` when neither
+    credential declares an explicit environment). Raises
+    :class:`WebhookEnvironmentMismatchError` on conflict, missing/non-boolean
+    ``data.is_test``, or inverted environment.
+    """
+    expected = resolve_expected_webhook_is_test(
+        api_key=api_key,
+        webhook_secret=webhook_secret,
+    )
+    if expected is None:
+        return None
+
+    data = payload.get("data") if isinstance(payload, Mapping) else None
+    if not isinstance(data, Mapping) or "is_test" not in data:
+        raise WebhookEnvironmentMismatchError(
+            "Webhook event payload is missing strict boolean data.is_test."
+        )
+    raw_is_test = data["is_test"]
+    if type(raw_is_test) is not bool:
+        raise WebhookEnvironmentMismatchError(
+            "Webhook event payload data.is_test must be a strict JSON boolean."
+        )
+    if raw_is_test is not expected:
+        raise WebhookEnvironmentMismatchError(
+            "Webhook event environment does not match configured Paymos credentials."
+        )
+    return expected
 
 
 def verify_webhook_signature(
