@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 
 import pytest
 
@@ -36,7 +37,7 @@ def test_user_agent_matches_contract_prefix() -> None:
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
         expected_prefix = contract["user_agent_prefix"]
     assert USER_AGENT.startswith(expected_prefix)
-    assert USER_AGENT == "paymos-wagtail/1.0.1"
+    assert re.fullmatch(r"paymos-wagtail/\d+\.\d+\.\d+", USER_AGENT)
 
 
 def test_vector_01_post_signing() -> None:

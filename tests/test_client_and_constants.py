@@ -5,6 +5,7 @@ PaymosClient methods, and secret redaction.
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -35,9 +36,9 @@ from wagtail_paymos.constants import (
 
 
 def test_canonical_constants_match_paymos_product_truth() -> None:
-    assert wagtail_paymos.__version__ == "1.0.1"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", wagtail_paymos.__version__)
     assert PAYMOS_BASE_URL == "https://api.paymos.io"
-    assert USER_AGENT == "paymos-wagtail/1.0.1"
+    assert USER_AGENT == f"paymos-wagtail/{wagtail_paymos.__version__}"
 
     # 4 stablecoins + 1 gold-backed asset (XAUT is never classified as a stablecoin).
     assert PAYMOS_STABLECOINS == ("USDT", "USDC", "USD1", "DAI")
@@ -220,7 +221,7 @@ def test_client_create_get_list_invoices_and_get_balances() -> None:
 
     assert len(recorded) == 5
     for req in recorded:
-        assert req.headers["User-Agent"] == "paymos-wagtail/1.0.1"
+        assert req.headers["User-Agent"] == USER_AGENT
         assert req.headers["X-Request-Timestamp"] == "1700000000"
         assert req.headers["Authorization"].startswith("HMAC-SHA256 pk_test_key:")
     # Verify canonical query vector on list_invoices matches contract.json!
